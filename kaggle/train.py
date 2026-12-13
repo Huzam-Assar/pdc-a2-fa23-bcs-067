@@ -13,7 +13,7 @@ Two cases:
 Writes /kaggle/working/model.pt and /kaggle/working/metrics.json.
 Accuracy = top-1 on test.txt (never trained on).
 """
-import csv, json, os, random, sys, time
+import csv, io, json, os, random, shutil, sys, time, zipfile
 from pathlib import Path
 
 import torch
@@ -44,13 +44,83 @@ def log(*a):
 
 
 # ---------------------------------------------------------------- locate inputs
-def find_food_root():
-    for dirpath, dirnames, filenames in os.walk(INPUT):
-        dirnames[:] = [d for d in dirnames if d != "images"]
-        p = Path(dirpath)
-        if (p / "meta" / "classes.txt").exists() and (p / "images").is_dir():
-            return p
-    raise SystemExit("Food-101 (meta/ + images/) not found under /kaggle/input")
+class FoodSource:
+    """Food-101 either as extracted folders (meta/, images/) or as the zip that
+    dansbecker/food-101 ships (food-101.zip containing a 5 GB food-101.zip made on macOS,
+    whose zip64 offsets are broken past 4 GB -> we repair the offsets and read in place)."""
+    def __init__(self):
+        self.root, self.zpath, self.infos = None, None, None
+        for dirpath, dirnames, filenames in os.walk(INPUT):
+            dirnames[:] = [d for d in dirnames if d != "images"]
+            p = Path(dirpath)
+            if (p / "meta" / "classes.txt").exists() and (p / "images").is_dir():
+                self.root = p
+                return
+        zips = [Path(d) / f for d, _, fs in os.walk(INPUT) for f in fs if f.endswith(".zip") and "food" in f.lower()]
+        if not zips:
+            raise SystemExit("Food-101 not found under /kaggle/input")
+        outer = zipfile.ZipFile(zips[0])
+        inner = [i for i in outer.infolist() if i.filename.endswith(".zip")]
+        if inner:                                  # zip inside zip -> copy inner to local disk once
+            self.zpath = "/tmp/food-101.zip"
+            if not os.path.exists(self.zpath):
+                with outer.open(inner[0]) as src, open(self.zpath, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 64 << 20)
+        else:
+            self.zpath = str(zips[0])
+        zf = zipfile.ZipFile(self.zpath)
+        fix_zip_offsets(zf)
+        self.infos = {}
+        for zi in zf.infolist():
+            n = zi.filename
+            if n.startswith("__MACOSX") or "/._" in n:
+                continue
+            if "/images/" in n and n.endswith(".jpg"):
+                self.infos[n.split("/images/")[1][:-4]] = zi
+            elif "/meta/" in n:
+                self.infos["meta/" + n.split("/meta/")[1]] = zi
+        self._zf, self._pid = zf, os.getpid()
+
+    def _z(self):
+        if self._zf is None or self._pid != os.getpid():   # one handle per DataLoader worker
+            self._zf, self._pid = zipfile.ZipFile(self.zpath), os.getpid()
+        return self._zf
+
+    def __getstate__(self):
+        d = dict(self.__dict__); d["_zf"] = None; return d
+
+    def meta(self, name):
+        if self.root:
+            return (self.root / "meta" / name).read_text()
+        return self._z().open(self.infos["meta/" + name]).read().decode()
+
+    def has(self, img_id):
+        return (self.root / "images" / f"{img_id}.jpg").exists() if self.root else img_id in self.infos
+
+    def open_image(self, img_id):
+        if self.root:
+            return Image.open(self.root / "images" / f"{img_id}.jpg")
+        return Image.open(io.BytesIO(self._z().open(self.infos[img_id]).read()))
+
+    def __str__(self):
+        return str(self.root or self.zpath)
+
+
+def fix_zip_offsets(zf):
+    """macOS Archive Utility writes 32-bit (wrapped) local-header offsets for >4 GB zips.
+    Walk entries in order and add multiples of 2**32 until each offset points at a 'PK\\x03\\x04' header."""
+    f, base, last = zf.fp, 0, -1
+    for zi in zf.infolist():
+        off = zi.header_offset + base
+        while off <= last:
+            base += 1 << 32; off = zi.header_offset + base
+        f.seek(off)
+        if f.read(4) != b"PK\x03\x04":
+            f.seek(off + (1 << 32))
+            if f.read(4) == b"PK\x03\x04":
+                base += 1 << 32; off += 1 << 32
+        zi.header_offset = off
+        last = off
 
 
 def find_files(slug, pattern):
@@ -64,12 +134,11 @@ def find_files(slug, pattern):
 
 
 # ---------------------------------------------------------------- split (identical to split.py)
-def split(seed, food_dir, tr=0.70, te=0.20):
-    meta = Path(food_dir) / "meta"
-    classes = [l.strip() for l in open(meta / "classes.txt") if l.strip()]
+def split(seed, src, tr=0.70, te=0.20):
+    classes = [l.strip() for l in src.meta("classes.txt").splitlines() if l.strip()]
     per = {c: [] for c in classes}
     for name in ("train.txt", "test.txt"):
-        for l in open(meta / name):
+        for l in src.meta(name).splitlines():
             if l.strip(): per[l.strip().split("/")[0]].append(l.strip())
     train, test, reserved = [], [], []
     for ci, c in enumerate(sorted(classes)):
@@ -91,15 +160,15 @@ test_tf = T.Compose([T.Resize(256), T.CenterCrop(224), T.ToTensor(), T.Normalize
 
 
 class Food(Dataset):
-    def __init__(self, root, items, tf):
-        self.root, self.items, self.tf = Path(root) / "images", items, tf
+    def __init__(self, src, items, tf):
+        self.src, self.items, self.tf = src, items, tf
 
     def __len__(self):
         return len(self.items)
 
     def __getitem__(self, i):
         img_id, y = self.items[i]
-        im = Image.open(self.root / f"{img_id}.jpg")
+        im = self.src.open_image(img_id)
         im.draft("RGB", (320, 320))          # fast JPEG decode at reduced size
         return self.tf(im.convert("RGB")), y
 
@@ -178,8 +247,9 @@ def main():
         raise SystemExit("No GPU - enable GPU T4 x2")
     torch.backends.cudnn.benchmark = True
 
-    root = find_food_root(); log("Food-101 root:", root)
-    classes = sorted(l.strip() for l in open(root / "meta" / "classes.txt") if l.strip())
+    t_src = time.time(); root = FoodSource()
+    log(f"Food-101 source: {root} ({time.time() - t_src:.0f}s to open)")
+    classes = sorted(l.strip() for l in root.meta("classes.txt").splitlines() if l.strip())
     cidx = {c: i for i, c in enumerate(classes)}
     train_ids, test_ids, _ = split(SEED, root, TRAIN_FRAC, TEST_FRAC)
     log(f"split: train={len(train_ids)} test={len(test_ids)}")
@@ -247,7 +317,7 @@ def main():
         with open(bfile) as f:
             for r in csv.DictReader(f):
                 iid, lab = r["image_id"].strip(), r["label"].strip()
-                if lab in cidx and (root / "images" / f"{iid}.jpg").exists():
+                if lab in cidx and root.has(iid):
                     new_items.append((iid, cidx[lab]))
         log(f"batch {batch_name}: {len(new_items)} usable rows")
         rnd = random.Random()

@@ -1,5 +1,5 @@
 #!/bin/bash
-# EC2 user-data (Ubuntu 24.04, t3.large / 8 GB, 30 GB gp3)
+# EC2 user-data (Ubuntu 24.04, m7i-flex.large / 8 GB, 30 GB gp3)
 # Installs Docker, Jenkins (+ plugins, security, the freestyle job) and the Kaggle CLI.
 # GitHub user: Huzam-Assar
 set -eux
@@ -7,17 +7,17 @@ GITHUB_USER="Huzam-Assar"
 REPO="pdc-a2-fa23-bcs-067"
 exec > /var/log/pdc-bootstrap.log 2>&1
 
-apt-get update
+rm -f /etc/apt/sources.list.d/jenkins.list; apt-get update
 apt-get install -y ca-certificates curl gnupg git python3 python3-venv python3-pip fontconfig openjdk-21-jre-headless docker.io
 systemctl enable --now docker
-fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab
+swapon --show | grep -q swapfile || { fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab; }
 
 # Kaggle CLI in a venv usable by jenkins + ubuntu
-python3 -m venv /opt/kaggle-venv && /opt/kaggle-venv/bin/pip install -q kaggle
+python3 -m venv /opt/kaggle-venv && /opt/kaggle-venv/bin/pip install -q kaggle six
 ln -sf /opt/kaggle-venv/bin/kaggle /usr/local/bin/kaggle
 
 # Jenkins
-curl -fsSL https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key -o /usr/share/keyrings/jenkins-keyring.asc
+curl -fsSL https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key -o /usr/share/keyrings/jenkins-keyring.asc
 echo "deb [signed-by=/usr/share/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/" > /etc/apt/sources.list.d/jenkins.list
 apt-get update && apt-get install -y jenkins
 systemctl stop jenkins

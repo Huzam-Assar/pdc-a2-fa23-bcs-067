@@ -50,14 +50,16 @@ class FoodSource:
     whose zip64 offsets are broken past 4 GB -> we repair the offsets and read in place)."""
     def __init__(self):
         self.root, self.zpath, self.infos = None, None, None
-        for dirpath, dirnames, filenames in os.walk(INPUT):
-            dirnames[:] = [d for d in dirnames if d != "images"]
-            p = Path(dirpath)
-            if (p / "meta" / "classes.txt").exists() and (p / "images").is_dir():
-                self.root = p
-                return
-        zips = [Path(d) / f for d, _, fs in os.walk(INPUT) for f in fs if f.endswith(".zip") and "food" in f.lower()]
+        # Prefer the zip: one 5 GB sequential copy to local disk (~30 s) is far faster than
+        # cold random reads of 101k small files from the /kaggle/input network mount (~90 img/s).
+        zips = [Path(d) / f for d, ds, fs in os.walk(INPUT) for f in fs if f.endswith(".zip") and "food" in f.lower()]
         if not zips:
+            for dirpath, dirnames, filenames in os.walk(INPUT):
+                dirnames[:] = [d for d in dirnames if d != "images"]
+                p = Path(dirpath)
+                if (p / "meta" / "classes.txt").exists() and (p / "images").is_dir():
+                    self.root = p
+                    return
             raise SystemExit("Food-101 not found under /kaggle/input")
         outer = zipfile.ZipFile(zips[0])
         inner = [i for i in outer.infolist() if i.filename.endswith(".zip")]
@@ -108,19 +110,26 @@ class FoodSource:
 
 def fix_zip_offsets(zf):
     """macOS Archive Utility writes 32-bit (wrapped) local-header offsets for >4 GB zips.
-    Walk entries in order and add multiples of 2**32 until each offset points at a 'PK\\x03\\x04' header."""
-    f, base, last = zf.fp, 0, -1
+    For every entry try offset + k * 2**32 and keep the one whose local header carries the same file name."""
+    import struct
+    f = zf.fp
+    size = f.seek(0, 2)
     for zi in zf.infolist():
-        off = zi.header_offset + base
-        while off <= last:
-            base += 1 << 32; off = zi.header_offset + base
-        f.seek(off)
-        if f.read(4) != b"PK\x03\x04":
-            f.seek(off + (1 << 32))
-            if f.read(4) == b"PK\x03\x04":
-                base += 1 << 32; off += 1 << 32
-        zi.header_offset = off
-        last = off
+        name = zi.orig_filename.encode("utf-8") if zi.flag_bits & 0x800 else zi.orig_filename.encode("cp437", "replace")
+        for k in range(4):
+            off = (zi.header_offset & 0xFFFFFFFF) + (k << 32)
+            if off + 30 > size:
+                break
+            f.seek(off)
+            h = f.read(30)
+            if h[:4] != b"PK\x03\x04":
+                continue
+            n = struct.unpack("<H", h[26:28])[0]
+            if f.read(n) == name:
+                zi.header_offset = off
+                break
+        if hasattr(zi, "_end_offset"):      # py>=3.12 overlap guard was computed from the wrong offsets
+            zi._end_offset = None
 
 
 def find_files(slug, pattern):

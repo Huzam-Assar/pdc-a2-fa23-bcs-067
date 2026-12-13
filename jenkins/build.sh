@@ -46,8 +46,8 @@ cp kaggle/train.py "$WORK/kernel/"
 sed "s#KAGGLE_USER#${KAGGLE_USERNAME}#g" kaggle/kernel-metadata.json > "$WORK/kernel/kernel-metadata.json"
 kaggle kernels push -p "$WORK/kernel" --accelerator NvidiaTeslaT4
 
-# ---------------------------------------------------------------- (3) poll (40 min timeout)
-DEADLINE=$(( $(date +%s) + 40*60 ))
+# ---------------------------------------------------------------- (3) poll (120 min timeout: Kaggle GPU queue can be slow)
+DEADLINE=$(( $(date +%s) + 120*60 ))
 sleep 30
 while true; do
   ST=$(kaggle kernels status "$KERNEL" 2>&1 | tail -n1)
@@ -56,7 +56,7 @@ while true; do
     *complete*|*COMPLETE*) break ;;
     *error*|*ERROR*|*cancel*|*CANCEL*) echo "Kaggle run failed"; kaggle kernels output "$KERNEL" -p "$WORK/out" || true; cat "$WORK/out"/*.log 2>/dev/null | tail -n 50 || true; exit 1 ;;
   esac
-  [ "$(date +%s)" -gt "$DEADLINE" ] && { echo "Timeout: Kaggle run took more than 40 minutes"; exit 1; }
+  [ "$(date +%s)" -gt "$DEADLINE" ] && { echo "Timeout: Kaggle run took more than 120 minutes"; exit 1; }
   sleep 30
 done
 

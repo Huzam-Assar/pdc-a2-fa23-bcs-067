@@ -10,6 +10,8 @@ set -euo pipefail
 ROLL=fa23-bcs-067
 KERNEL="${KAGGLE_USERNAME}/pdc-a2-${ROLL}-train"
 IMAGE="${DOCKER_USER}/${ROLL}-food101"
+# new-style Kaggle tokens (KGAT_...) are read from KAGGLE_API_TOKEN
+case "${KAGGLE_KEY:-}" in KGAT_*) export KAGGLE_API_TOKEN="$KAGGLE_KEY"; unset KAGGLE_KEY ;; esac
 W=$(mktemp -d)
 
 for ds in batches checkpoint; do

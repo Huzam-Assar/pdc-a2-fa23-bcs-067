@@ -1,0 +1,6 @@
+artifacts/
+model/
+*.pt
+__pycache__/
+.venv/
+kaggle.json

@@ -10,18 +10,24 @@ Two cases:
   * Later runs (checkpoint dataset has model.pt): load it and train 5 more epochs on
     the new batch rows + 30,000 random train.txt images.
 
+Data path (keeps the GPUs busy on a 4-vCPU Kaggle VM): Food-101 is read from its zip on local
+disk, every image is decoded once into a uint8 cache (train: Resize 256 + CenterCrop 240,
+test: Resize 256 + CenterCrop 224 - the same preprocessing as the web app), and the random
+resized crop / flip augmentation runs on the GPU.
+
 Writes /kaggle/working/model.pt and /kaggle/working/metrics.json.
 Accuracy = top-1 on test.txt (never trained on).
 """
-import csv, io, json, os, random, shutil, sys, time, zipfile
+import csv, io, json, math, multiprocessing as mp, os, random, shutil, sys, time, zipfile
 from pathlib import Path
 
 import torch
 import torch.nn as nn
+import numpy as np
+import torch.nn.functional as Fn
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset
 import torchvision
-from torchvision import transforms as T
+from torchvision.transforms import functional as TF
 
 # ---------------------------------------------------------------- settings
 STUDENT_ID = "FA23-BCS-067"
@@ -34,6 +40,7 @@ RETRAIN_EPOCHS = 5
 RETRAIN_EXTRA = 30000
 BATCH_PER_GPU = 64
 WORKERS = os.cpu_count() or 4
+SMOKE = False                     # tiny CPU self-test (used only to check the code path)
 OUT = Path("/kaggle/working")
 INPUT = Path("/kaggle/input")
 T0 = time.time()
@@ -158,34 +165,83 @@ def split(seed, src, tr=0.70, te=0.20):
     return train, test, reserved
 
 
-# ---------------------------------------------------------------- data
-MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-train_tf = T.Compose([
-    T.RandomResizedCrop(224, scale=(0.35, 1.0)),
-    T.RandomHorizontalFlip(),
-    T.ColorJitter(0.2, 0.2, 0.2),
-    T.ToTensor(), T.Normalize(MEAN, STD)])
-test_tf = T.Compose([T.Resize(256), T.CenterCrop(224), T.ToTensor(), T.Normalize(MEAN, STD)])
+# ---------------------------------------------------------------- image cache (decode once)
+TRAIN_CACHE, TEST_RES = 240, 224
+_W = {}
 
 
-class Food(Dataset):
-    def __init__(self, src, items, tf):
-        self.src, self.items, self.tf = src, items, tf
-
-    def __len__(self):
-        return len(self.items)
-
-    def __getitem__(self, i):
-        img_id, y = self.items[i]
-        im = self.src.open_image(img_id)
-        im.draft("RGB", (320, 320))          # fast JPEG decode at reduced size
-        return self.tf(im.convert("RGB")), y
+def _init_worker(src):
+    _W["src"] = src
 
 
-def loader(ds, train, bs):
-    return DataLoader(ds, batch_size=bs, shuffle=train, num_workers=WORKERS,
-                      pin_memory=True, drop_last=train, persistent_workers=False,
-                      prefetch_factor=4)
+def _cache_chunk(args):
+    path, shape, start, ids, size = args
+    mm = np.memmap(path, dtype=np.uint8, mode="r+", shape=shape)
+    src = _W["src"]
+    for j, iid in enumerate(ids):
+        im = src.open_image(iid).convert("RGB")
+        im = TF.center_crop(TF.resize(im, 256), size)       # identical to the app's Resize(256)+CenterCrop
+        mm[start + j] = np.asarray(im, dtype=np.uint8)
+    mm.flush()
+    return len(ids)
+
+
+def build_cache(src, ids, size, name):
+    t = time.time()
+    path = f"/tmp/cache_{name}.u8"
+    shape = (len(ids), size, size, 3)
+    np.memmap(path, dtype=np.uint8, mode="w+", shape=shape).flush()
+    chunk = 256
+    tasks = [(path, shape, i, ids[i:i + chunk], size) for i in range(0, len(ids), chunk)]
+    with mp.get_context("fork").Pool(WORKERS, initializer=_init_worker, initargs=(src,)) as pool:
+        for _ in pool.imap_unordered(_cache_chunk, tasks):
+            pass
+    mm = np.memmap(path, dtype=np.uint8, mode="r+", shape=shape)
+    log(f"cached {len(ids)} {name} images at {size}px in {time.time() - t:.0f}s")
+    return torch.from_numpy(mm)
+
+
+MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1) * 255
+STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1) * 255
+
+
+def gpu_random_resized_crop(x, out, scale=(0.35, 1.0), ratio=(3 / 4, 4 / 3)):
+    """Per-sample RandomResizedCrop + horizontal flip, done on the GPU with one affine grid."""
+    B, dev = x.shape[0], x.device
+    area = torch.empty(B, device=dev).uniform_(*scale)
+    r = torch.exp(torch.empty(B, device=dev).uniform_(math.log(ratio[0]), math.log(ratio[1])))
+    sx = torch.sqrt(area * r).clamp(max=1.0)
+    sy = torch.sqrt(area / r).clamp(max=1.0)
+    tx = (torch.rand(B, device=dev) * 2 - 1) * (1 - sx)
+    ty = (torch.rand(B, device=dev) * 2 - 1) * (1 - sy)
+    flip = torch.where(torch.rand(B, device=dev) < 0.5, -1.0, 1.0)
+    theta = torch.zeros(B, 2, 3, device=dev)
+    theta[:, 0, 0], theta[:, 0, 2], theta[:, 1, 1], theta[:, 1, 2] = sx * flip, tx, sy, ty
+    grid = Fn.affine_grid(theta, (B, x.shape[1], out, out), align_corners=False)
+    return Fn.grid_sample(x, grid, mode="bilinear", padding_mode="reflection", align_corners=False)
+
+
+def prep(xb, train, dev):
+    x = xb.to(dev, non_blocking=True).permute(0, 3, 1, 2).float()
+    if train:
+        x = gpu_random_resized_crop(x, TEST_RES)
+    x = (x - MEAN.to(dev)) / STD.to(dev)
+    return x.contiguous(memory_format=torch.channels_last)
+
+
+def batches(X, Y, bs, train):
+    n = len(X)
+    order = torch.randperm(n) if train else torch.arange(n)
+    stop = n - n % bs if train and n >= bs else n
+    for i in range(0, stop, bs):
+        idx = order[i:i + bs]
+        if not train:
+            xb = X[int(idx[0]):int(idx[-1]) + 1]
+        else:
+            xb = X[idx.sort().values]
+            idx = idx.sort().values
+        xb = xb.pin_memory() if DEV.type == "cuda" else xb
+        yield xb, Y[idx]
 
 
 # ---------------------------------------------------------------- model
@@ -196,7 +252,7 @@ class AmpWrap(nn.Module):
         self.net = net
 
     def forward(self, x):
-        with torch.autocast("cuda", dtype=torch.float16):
+        with torch.autocast(DEV.type, dtype=torch.float16, enabled=DEV.type == "cuda"):
             return self.net(x)
 
 
@@ -207,30 +263,30 @@ def build_model(num_classes, pretrained):
     return m
 
 
-def run_epoch(model, dl, opt, sched, scaler, crit):
+def run_epoch(model, X, Y, bs, opt, sched, scaler, crit):
     model.train()
     t = time.time(); n = 0; correct = 0; loss_sum = 0.0
-    for x, y in dl:
-        x = x.cuda(non_blocking=True).to(memory_format=torch.channels_last)
-        y = y.cuda(non_blocking=True)
+    for xb, yb in batches(X, Y, bs, True):
+        x = prep(xb, True, DEV)
+        y = yb.to(DEV, non_blocking=True)
         out = model(x)
         loss = crit(out.float(), y)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.step(opt); scaler.update(); sched.step()
         n += y.numel(); correct += (out.argmax(1) == y).sum().item(); loss_sum += loss.item() * y.numel()
-    torch.cuda.synchronize()
-    return time.time() - t, loss_sum / n, correct / n
+    if DEV.type == "cuda":
+        torch.cuda.synchronize()
+    return time.time() - t, loss_sum / max(n, 1), correct / max(n, 1)
 
 
 @torch.no_grad()
-def evaluate(model, dl):
-    model.eval(); correct = n = 0
-    for x, y in dl:
-        x = x.cuda(non_blocking=True).to(memory_format=torch.channels_last)
-        out = model(x)
-        correct += (out.argmax(1).cpu() == y).sum().item(); n += y.numel()
-    return correct / n
+def evaluate(model, X, Y):
+    model.eval(); correct = 0
+    for xb, yb in batches(X, Y, 256, False):
+        out = model(prep(xb, False, DEV))
+        correct += (out.argmax(1).cpu() == yb).sum().item()
+    return correct / len(Y)
 
 
 def make_opt(model, lr, steps, warmup):
@@ -243,16 +299,19 @@ def make_opt(model, lr, steps, warmup):
         if s < warmup:
             return (s + 1) / warmup
         p = (s - warmup) / max(1, steps - warmup)
-        return 0.5 * (1 + torch.cos(torch.tensor(p * 3.14159265))).item()
+        return 0.5 * (1 + math.cos(math.pi * min(p, 1.0)))
     return opt, torch.optim.lr_scheduler.LambdaLR(opt, f)
 
 
 # ---------------------------------------------------------------- main
+DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
 def main():
     ngpu = torch.cuda.device_count()
     log(f"torch {torch.__version__} | GPU count = {ngpu} |",
-        [torch.cuda.get_device_name(i) for i in range(ngpu)])
-    if ngpu == 0:
+        [torch.cuda.get_device_name(i) for i in range(ngpu)], "| CPUs =", os.cpu_count())
+    if ngpu == 0 and not SMOKE:
         raise SystemExit("No GPU - enable GPU T4 x2")
     torch.backends.cudnn.benchmark = True
 
@@ -264,46 +323,44 @@ def main():
     log(f"split: train={len(train_ids)} test={len(test_ids)}")
     (OUT / "train.txt").write_text("\n".join(train_ids))
     (OUT / "test.txt").write_text("\n".join(test_ids))
-    to_items = lambda ids: [(i, cidx[i.split('/')[0]]) for i in ids]
-    test_dl = loader(Food(root, to_items(test_ids), test_tf), False, 256)
+    if SMOKE:
+        rnd = random.Random(0); train_ids = rnd.sample(train_ids, 512); test_ids = rnd.sample(test_ids, 256)
+    labels = lambda ids: torch.tensor([cidx[i.split("/")[0]] for i in ids])
+    Xte, Yte = build_cache(root, test_ids, TEST_RES, "test"), labels(test_ids)
 
     ckpts = find_files(CKPT_SLUG, "model.pt")
     crit = nn.CrossEntropyLoss(label_smoothing=0.1)
-    scaler = torch.cuda.amp.GradScaler()
+    scaler = torch.amp.GradScaler(DEV.type, enabled=DEV.type == "cuda")
+    G = max(ngpu, 1)
 
     if not ckpts:
         # ------------------------------------------------ FIRST RUN
         log("No checkpoint found -> first run (ImageNet-pretrained ResNet-50)")
-        net = build_model(len(classes), True).cuda().to(memory_format=torch.channels_last)
-        items = to_items(train_ids)
-        gbs = BATCH_PER_GPU * ngpu
-        steps_per_epoch_2 = len(items) // gbs
-        steps_per_epoch_1 = len(items) // BATCH_PER_GPU
-        total = steps_per_epoch_1 + steps_per_epoch_2 * (FIRST_EPOCHS - 1)
-        opt, sched = make_opt(net, 0.1 * gbs / 256, total, steps_per_epoch_1)
-        ds = Food(root, items, train_tf)
+        net = build_model(len(classes), not SMOKE).to(DEV).to(memory_format=torch.channels_last)
+        X, Y = build_cache(root, train_ids, TRAIN_CACHE, "train"), labels(train_ids)
+        epochs = 2 if SMOKE else FIRST_EPOCHS
+        gbs = BATCH_PER_GPU * G
+        spe1, spe2 = len(X) // BATCH_PER_GPU, len(X) // gbs
+        opt, sched = make_opt(net, 0.1 * gbs / 256, spe1 + spe2 * (epochs - 1), spe1)
         epoch_times = {}
 
         # epoch 1 on a single GPU
-        m1 = AmpWrap(net)
-        dt, l, a = run_epoch(m1, loader(ds, True, BATCH_PER_GPU), opt, sched, scaler, crit)
+        dt, l, a = run_epoch(AmpWrap(net), X, Y, BATCH_PER_GPU, opt, sched, scaler, crit)
         epoch_times["1gpu_epoch_sec"] = round(dt, 1)
-        log(f"epoch 1/{FIRST_EPOCHS} [1 GPU]  time={dt:.1f}s loss={l:.3f} train_acc={a:.3f}")
+        log(f"epoch 1/{epochs} [1 GPU] time={dt:.1f}s loss={l:.3f} train_acc={a:.3f}")
 
-        # remaining epochs on all GPUs
+        # remaining epochs on all GPUs (data parallel)
         model = nn.DataParallel(AmpWrap(net)) if ngpu > 1 else AmpWrap(net)
-        dl = loader(ds, True, gbs)
         t2 = []
-        for ep in range(2, FIRST_EPOCHS + 1):
-            dt, l, a = run_epoch(model, dl, opt, sched, scaler, crit)
+        for ep in range(2, epochs + 1):
+            dt, l, a = run_epoch(model, X, Y, gbs, opt, sched, scaler, crit)
             t2.append(dt)
-            log(f"epoch {ep}/{FIRST_EPOCHS} [{ngpu} GPU] time={dt:.1f}s loss={l:.3f} train_acc={a:.3f}")
-            if ep % 5 == 0 and ep != FIRST_EPOCHS:
-                log(f"   test acc = {evaluate(model, test_dl):.4f}")
-        epoch_times[f"{ngpu}gpu_epoch_sec"] = round(sum(t2) / len(t2), 1)
-        acc = evaluate(model, test_dl)
-        meta = {"trained_on_batch": "none", "model_version": "initial",
-                "gpus": ngpu, "train_minutes": None}
+            log(f"epoch {ep}/{epochs} [{G} GPU] time={dt:.1f}s loss={l:.3f} train_acc={a:.3f}")
+            if ep % 5 == 0 and ep != epochs:
+                log(f"   test acc = {evaluate(model, Xte, Yte):.4f}")
+        epoch_times[f"{G}gpu_epoch_sec"] = round(sum(t2) / len(t2), 1)
+        acc = evaluate(model, Xte, Yte)
+        meta = {"trained_on_batch": "none", "model_version": "initial", "gpus": ngpu, "train_minutes": None}
     else:
         # ------------------------------------------------ RETRAIN
         ck = torch.load(ckpts[0], map_location="cpu")
@@ -314,34 +371,34 @@ def main():
             prev = json.load(open(pm))
         log("previous metrics:", prev)
         net = build_model(len(classes), False)
-        net.load_state_dict({k: v.float() for k, v in ck["state_dict"].items()})
-        net = net.cuda().to(memory_format=torch.channels_last)
+        net.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in ck["state_dict"].items()})
+        net = net.to(DEV).to(memory_format=torch.channels_last)
 
-        batches = find_files(BATCH_SLUG, "*.csv")
-        if not batches:
+        batches_csv = find_files(BATCH_SLUG, "*.csv")
+        if not batches_csv:
             raise SystemExit("No batch csv found in batch dataset")
-        bfile = max(batches, key=lambda p: p.stat().st_mtime) if len(batches) > 1 else batches[0]
+        bfile = max(batches_csv, key=lambda p: p.stat().st_mtime)
         batch_name = bfile.stem
-        new_items = []
+        new_ids, new_y = [], []
         with open(bfile) as f:
             for r in csv.DictReader(f):
                 iid, lab = r["image_id"].strip(), r["label"].strip()
                 if lab in cidx and root.has(iid):
-                    new_items.append((iid, cidx[lab]))
-        log(f"batch {batch_name}: {len(new_items)} usable rows")
-        rnd = random.Random()
-        extra = to_items(rnd.sample(train_ids, RETRAIN_EXTRA))
-        items = new_items + extra
-        ds = Food(root, items, train_tf)
-        gbs = BATCH_PER_GPU * ngpu
+                    new_ids.append(iid); new_y.append(cidx[lab])
+        log(f"batch {batch_name}: {len(new_ids)} usable rows")
+        extra = random.Random().sample(train_ids, 64 if SMOKE else RETRAIN_EXTRA)
+        ids = new_ids + extra
+        X = build_cache(root, ids, TRAIN_CACHE, "retrain")
+        Y = torch.tensor(new_y + [cidx[i.split("/")[0]] for i in extra])
+        gbs = BATCH_PER_GPU * G
         model = nn.DataParallel(AmpWrap(net)) if ngpu > 1 else AmpWrap(net)
-        dl = loader(ds, True, gbs)
-        steps = len(dl) * RETRAIN_EPOCHS
-        opt, sched = make_opt(net, 0.004 * gbs / 256, steps, len(dl) // 2)
-        for ep in range(1, RETRAIN_EPOCHS + 1):
-            dt, l, a = run_epoch(model, dl, opt, sched, scaler, crit)
-            log(f"retrain epoch {ep}/{RETRAIN_EPOCHS} [{ngpu} GPU] time={dt:.1f}s loss={l:.3f} train_acc={a:.3f}")
-        acc = evaluate(model, test_dl)
+        epochs = 1 if SMOKE else RETRAIN_EPOCHS
+        spe = len(X) // gbs
+        opt, sched = make_opt(net, 0.004 * gbs / 256, spe * epochs, spe // 2)
+        for ep in range(1, epochs + 1):
+            dt, l, a = run_epoch(model, X, Y, gbs, opt, sched, scaler, crit)
+            log(f"retrain epoch {ep}/{epochs} [{G} GPU] time={dt:.1f}s loss={l:.3f} train_acc={a:.3f}")
+        acc = evaluate(model, Xte, Yte)
         epoch_times = prev.get("epoch_times", {})
         meta = {"trained_on_batch": batch_name,
                 "model_version": prev.get("model_version", "initial"),

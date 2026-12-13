@@ -5,7 +5,7 @@
 | Item | Value |
 |---|---|
 | Split seed | 366760647 (`config/FA23-BCS-067.json`) |
-| Model | ResNet-50 (ImageNet V2 weights), fine-tuned, AMP fp16, DataParallel on 2×T4 |
+| Model | ResNet-50 (ImageNet V2 weights), fine-tuned, AMP fp16, DistributedDataParallel (one process per GPU) on 2×T4 |
 | Kaggle kernel | `huzamm/pdc-a2-fa23-bcs-067-train` (script, GPU T4 x2, internet on) |
 | Kaggle datasets (private) | `huzamm/fa23-bcs-067-batches`, `huzamm/fa23-bcs-067-checkpoint` |
 | Docker Hub | `huzam/fa23-bcs-067-food101` (`:latest`, `:build-N`) |

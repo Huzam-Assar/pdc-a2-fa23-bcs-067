@@ -5,6 +5,8 @@
 #   DOCKER_USER     / DOCKER_TOKEN (Username+password credential "dockerhub")
 set -euo pipefail
 export PATH="$PATH:/opt/kaggle-venv/bin"
+# new-style Kaggle tokens (KGAT_...) are read from KAGGLE_API_TOKEN
+case "${KAGGLE_KEY:-}" in KGAT_*) export KAGGLE_API_TOKEN="$KAGGLE_KEY"; unset KAGGLE_KEY ;; esac
 
 ROLL=fa23-bcs-067
 IMAGE="${DOCKER_USER}/${ROLL}-food101"

@@ -230,6 +230,24 @@ def prep(xb, train, dev):
 
 
 def batches(X, Y, bs, train):
+    """Gather + pin the next batches in a background thread while the GPUs work on the current one."""
+    import queue, threading
+    q = queue.Queue(maxsize=4)
+    done = object()
+
+    def work():
+        for item in _batches(X, Y, bs, train):
+            q.put(item)
+        q.put(done)
+    threading.Thread(target=work, daemon=True).start()
+    while True:
+        item = q.get()
+        if item is done:
+            return
+        yield item
+
+
+def _batches(X, Y, bs, train):
     n = len(X)
     order = torch.randperm(n) if train else torch.arange(n)
     stop = n - n % bs if train and n >= bs else n

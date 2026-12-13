@@ -26,7 +26,12 @@ done
 
 mkdir -p "$W/kernel"; cp kaggle/train.py "$W/kernel/"
 sed "s#KAGGLE_USER#${KAGGLE_USERNAME}#g" kaggle/kernel-metadata.json > "$W/kernel/kernel-metadata.json"
-kaggle kernels push -p "$W/kernel" --accelerator NvidiaTeslaT4
+# if a run is already queued/running/finished on Kaggle (e.g. started from the web UI), just wait for it
+PRE=$(kaggle kernels status "$KERNEL" 2>/dev/null | tail -n1 || true)
+case "$PRE" in
+  *QUEUED*|*RUNNING*|*COMPLETE*) echo "Kaggle run already exists ($PRE) - not pushing again" ;;
+  *) kaggle kernels push -p "$W/kernel" --accelerator NvidiaTeslaT4 ;;
+esac
 sleep 60
 while true; do
   ST=$(kaggle kernels status "$KERNEL" | tail -n1); echo "$(date +%H:%M) $ST"
